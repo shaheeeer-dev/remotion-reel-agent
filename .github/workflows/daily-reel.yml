@@ -1,9 +1,6 @@
 name: Daily Automated Instagram Reel
 
 on:
-  schedule:
-    # 09:15 UTC = 14:15 (2:15 PM) Asia/Karachi (PKT) off-peak fallback cron
-    - cron: '15 9 * * *'
   repository_dispatch:
     types: [daily-reel-publish]
   workflow_dispatch:
@@ -66,12 +63,8 @@ jobs:
       - name: Setup Kokoro TTS Models
         run: npm run setup:kokoro
 
-      - name: Generate Prisma Client & Synchronize Database Schema
-        run: |
-          npm run prisma:generate
-          npx prisma db push --schema=apps/api/prisma/schema.prisma
-        env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      - name: Generate Prisma Client
+        run: npm run prisma:generate
 
       - name: Execute Daily Reel Pipeline
         run: npm run publish:daily

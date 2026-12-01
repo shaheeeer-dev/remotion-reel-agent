@@ -14,11 +14,89 @@ dotenv.config();
 
 const prisma = new PrismaClient();
 
+async function wakeDatabase(maxAttempts = 4): Promise<void> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await prisma.$queryRaw`SELECT 1`;
+      return;
+    } catch (err: any) {
+      if (attempt === maxAttempts) throw err;
+      const delayMs = attempt * 3000;
+      console.warn(
+        `⚠️ Database wake-up attempt ${attempt}/${maxAttempts} failed (${err?.code || err?.message}). Retrying in ${delayMs / 1000}s...`
+      );
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+function selectRelevantKnowledge(
+  selectedTopic: any,
+  allApprovedDocs: Array<{ id: string; title: string; category: string; content: string }>
+): Array<{ title: string; content: string }> {
+  const MAX_DOCS = 4;
+  const MAX_CHARS_PER_DOC = 5000;
+  const chosen = new Map<string, { title: string; content: string }>();
+
+  const addDoc = (doc: { id: string; title: string; content: string }) => {
+    if (chosen.size >= MAX_DOCS || chosen.has(doc.id)) return;
+    chosen.set(doc.id, {
+      title: doc.title,
+      content: doc.content.slice(0, MAX_CHARS_PER_DOC),
+    });
+  };
+
+  // 1. Prefer documents explicitly linked to the selected topic
+  if (Array.isArray(selectedTopic.documents)) {
+    for (const link of selectedTopic.documents) {
+      const doc = link?.document;
+      if (doc && doc.isApproved) {
+        addDoc(doc);
+      }
+    }
+  }
+
+  // 2. Match approved documents by category or title keyword overlap
+  const topicWords = selectedTopic.title
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w: string) => w.length > 2);
+  const topicCategory = (selectedTopic.category || '').toLowerCase();
+
+  const scored = allApprovedDocs
+    .filter((doc) => !chosen.has(doc.id))
+    .map((doc) => {
+      const docCat = doc.category.toLowerCase();
+      const docTitle = doc.title.toLowerCase();
+      let score = 0;
+      if (topicCategory && (docCat === topicCategory || docCat.includes(topicCategory) || topicCategory.includes(docCat))) {
+        score += 5;
+      }
+      for (const word of topicWords) {
+        if (docTitle.includes(word)) score += 3;
+      }
+      return { doc, score };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  for (const item of scored) {
+    if (chosen.size >= MAX_DOCS) break;
+    if (item.score > 0 || chosen.size === 0) {
+      addDoc(item.doc);
+    }
+  }
+
+  return Array.from(chosen.values());
+}
+
 async function main() {
   console.log('\n=============================================================');
   console.log('🚀 LEARN OPS DAILY REEL AUTOMATION PIPELINE');
   console.log(`⏰ Executing at: ${new Date().toISOString()}`);
   console.log('=============================================================\n');
+
+  await wakeDatabase();
 
   // 1. Fetch Brand Configuration
   const brand = await prisma.brand.findFirst({
@@ -29,7 +107,7 @@ async function main() {
     throw new Error('❌ Fatal: No Brand record found in database. Run database seed or create a Brand first.');
   }
 
-  console.log(`[1/8] Brand Loaded: "${brand.displayName}" (${brand.name})`);
+  console.log(`[1/8] Brand Loaded: "${brand.displayName}" (${brand.slug})`);
 
   // Check today's date in Brand's timezone (Asia/Karachi)
   const brandTz = brand.timezone || env.SCHEDULER_TIMEZONE || 'Asia/Karachi';
@@ -91,7 +169,10 @@ async function main() {
     console.log('\n[3/8] Generating technical script with Gemini (Failover & Retry active)...');
     const approvedDocs = await prisma.knowledgeDocument.findMany({
       where: { brandId: brand.id, isApproved: true },
+      select: { id: true, title: true, category: true, content: true },
     });
+    const relevantKnowledge = selectRelevantKnowledge(selectedTopic, approvedDocs);
+    console.log(`      Using ${relevantKnowledge.length}/${approvedDocs.length} relevant curriculum docs for grounding.`);
 
     const targetDurationSeconds = brand.defaultDuration || 20;
 
@@ -102,7 +183,7 @@ async function main() {
       brandTone: brand.profile?.voiceTone || 'energetic',
       brandAudience: brand.profile?.audience || 'junior-to-mid',
       targetDurationSeconds,
-      approvedKnowledge: approvedDocs.map((d) => ({ title: d.title, content: d.content })),
+      approvedKnowledge: relevantKnowledge,
     });
 
     console.log(`✅ Script generated successfully: "${script.topic}"`);
@@ -280,28 +361,33 @@ async function main() {
           where: { id: reel.id },
           data: { status: REEL_STATUS.FAILED },
         });
+        throw new Error(`Instagram publish failed: ${publishRes.error}`);
       }
     }
 
-    // 8. Backlog Replenishment Check
-    console.log('\n[8/8] Checking topic backlog health...');
-    const queuedCount = await prisma.topic.count({
-      where: { brandId: brand.id, status: 'QUEUED', isUsed: false },
-    });
-    console.log(`Current Queued Topics remaining: ${queuedCount}`);
-
-    if (queuedCount < 20) {
-      console.log(`⚠️ Backlog (${queuedCount}) is below target threshold of 20. Replenishing backlog...`);
-      await topicDiscoveryService.replenishBacklog(brand.id, 25);
-    } else {
-      console.log('✅ Backlog health is strong (>20 topics). No replenishment needed today.');
-    }
-
-    // Mark JobRun as SUCCEEDED
+    // Mark JobRun as SUCCEEDED once publishing finishes so non-critical backlog replenishment cannot regress status
     await prisma.jobRun.update({
       where: { id: jobRun.id },
-      data: { status: 'SUCCEEDED', completedAt: new Date() },
+      data: { status: 'SUCCEEDED', reelId: reel.id, completedAt: new Date() },
     });
+
+    // 8. Backlog Replenishment Check (non-fatal)
+    console.log('\n[8/8] Checking topic backlog health...');
+    try {
+      const queuedCount = await prisma.topic.count({
+        where: { brandId: brand.id, status: 'QUEUED', isUsed: false },
+      });
+      console.log(`Current Queued Topics remaining: ${queuedCount}`);
+
+      if (queuedCount < 20) {
+        console.log(`⚠️ Backlog (${queuedCount}) is below target threshold of 20. Replenishing backlog...`);
+        await topicDiscoveryService.ensureBacklog(brand.id, 25);
+      } else {
+        console.log('✅ Backlog health is strong (>20 topics). No replenishment needed today.');
+      }
+    } catch (backlogErr: any) {
+      console.warn('⚠️ Non-fatal backlog replenishment warning:', backlogErr?.message || backlogErr);
+    }
 
     console.log('\n=============================================================');
     console.log('✨ DAILY PIPELINE RUN COMPLETE & SUCCEEDED!');
@@ -310,7 +396,11 @@ async function main() {
     console.error('\n❌ Fatal error in daily pipeline execution:', err);
     await prisma.jobRun.update({
       where: { id: jobRun.id },
-      data: { status: 'FAILED', completedAt: new Date(), errorMessage: err.message },
+      data: {
+        status: 'FAILED',
+        completedAt: new Date(),
+        errorSummary: String(err?.message || err).slice(0, 500),
+      },
     }).catch(() => {});
     process.exit(1);
   } finally {
